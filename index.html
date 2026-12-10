@@ -3,7 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Buku Kas — Catatan Keuangan Harian</title>
+    <title>Catatan Finansial Abrar imut Ganteng — Catatan Keuangan Harian</title>
+    <link rel="icon" type="image/png" href="logogue.jpg">
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- Google Fonts: Plus Jakarta Sans & JetBrains Mono -->
@@ -92,6 +93,8 @@
     <header class="border-b border-rule bg-surface">
         <div class="max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-wrap items-center gap-2.5 sm:gap-3">
+                <img src="logogue.png" alt="Logo Abrar" onerror="this.style.display='none'"
+                    class="w-10 h-10 rounded-full object-cover object-top border border-rule shrink-0 bg-paper">
                 <div>
                     <div class="flex items-baseline gap-2.5">
                         <span class="text-lg font-bold tracking-tight text-ink">Catatan Finansial Abrar imut Ganteng </span>
@@ -391,6 +394,7 @@
         let categoryChart = null;
         let balanceChart = null;
         let realtimeChannel = null;
+        let pollingIntervalId = null;
         let isSubmitting = false;
 
         /**
@@ -408,6 +412,10 @@
                 badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-pine/25 bg-pine-tint text-[11px] font-semibold text-pine';
                 dot.className = 'w-2 h-2 rounded-full bg-pine animate-pulse';
                 footerNote.textContent = 'Buku Kas — Terhubung ke Supabase PostgreSQL Realtime.';
+            } else if (mode === 'sync') {
+                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-pine/25 bg-pine-tint text-[11px] font-semibold text-pine';
+                dot.className = 'w-2 h-2 rounded-full bg-pine';
+                footerNote.textContent = 'Buku Kas — Terhubung ke Supabase PostgreSQL (Mode Sinkronisasi HTTP).';
             } else if (mode === 'error') {
                 badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-terracotta/25 bg-terracotta-tint text-[11px] font-semibold text-terracotta';
                 dot.className = 'w-2 h-2 rounded-full bg-terracotta';
@@ -493,40 +501,79 @@
 
         /**
          * Berlangganan perubahan real-time dari tabel `public.transactions` di Supabase.
+         * Dilengkapi fallback polling HTTP jika WebSocket diblokir oleh sandbox browser.
          */
         function subscribeRealtime() {
             if (!sbClient) return;
 
-            if (realtimeChannel) {
-                sbClient.removeChannel(realtimeChannel);
-            }
+            const startHttpFallback = () => {
+                updateConnectionBadge('sync', 'Supabase Cloud Aktif');
+                if (pollingIntervalId) clearInterval(pollingIntervalId);
+                pollingIntervalId = setInterval(() => {
+                    if (!isSubmitting) {
+                        loadRecords(true);
+                    }
+                }, 15000);
+            };
 
-            realtimeChannel = sbClient
-                .channel('public:transactions')
-                .on(
-                    'postgres_changes',
-                    { event: '*', schema: 'public', table: 'transactions' },
-                    async (payload) => {
-                        await loadRecords(true);
-                        const eventLabel = {
-                            INSERT: 'Transaksi baru masuk (Realtime)',
-                            UPDATE: 'Perubahan transaksi tersinkron (Realtime)',
-                            DELETE: 'Penghapusan transaksi tersinkron (Realtime)'
-                        }[payload.eventType];
+            try {
+                if (typeof WebSocket === 'undefined') {
+                    startHttpFallback();
+                    return;
+                }
 
-                        if (eventLabel) {
-                            showToast(eventLabel);
+                if (realtimeChannel) {
+                    sbClient.removeChannel(realtimeChannel);
+                }
+
+                realtimeChannel = sbClient
+                    .channel('public:transactions')
+                    .on(
+                        'postgres_changes',
+                        { event: '*', schema: 'public', table: 'transactions' },
+                        async (payload) => {
+                            await loadRecords(true);
+                            const eventLabel = {
+                                INSERT: 'Transaksi baru masuk (Realtime)',
+                                UPDATE: 'Perubahan transaksi tersinkron (Realtime)',
+                                DELETE: 'Penghapusan transaksi tersinkron (Realtime)'
+                            }[payload.eventType];
+
+                            if (eventLabel) {
+                                showToast(eventLabel);
+                            }
                         }
-                    }
-                )
-                .subscribe((status) => {
-                    if (status === 'SUBSCRIBED') {
-                        updateConnectionBadge('realtime', 'Supabase Realtime Aktif');
-                    } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-                        updateConnectionBadge('error', 'Realtime Terputus');
-                    }
-                });
+                    )
+                    .subscribe((status, err) => {
+                        if (status === 'SUBSCRIBED') {
+                            if (pollingIntervalId) {
+                                clearInterval(pollingIntervalId);
+                                pollingIntervalId = null;
+                            }
+                            updateConnectionBadge('realtime', 'Supabase Realtime Aktif');
+                        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || err) {
+                            startHttpFallback();
+                        }
+                    });
+            } catch (err) {
+                console.warn('WebSocket tidak diizinkan di lingkungan ini, beralih ke sinkronisasi HTTP:', err);
+                startHttpFallback();
+            }
         }
+
+        // Tangkap penolakan promise WebSocket dari sandbox pratinjau agar tidak memicu error konsol
+        window.addEventListener('unhandledrejection', (event) => {
+            const msg = String(event?.reason?.message || event?.reason || '');
+            if (msg.includes('WebSocket not available') || msg.includes('realtime/v1/websocket')) {
+                event.preventDefault();
+                updateConnectionBadge('sync', 'Supabase Cloud Aktif');
+                if (!pollingIntervalId && sbClient) {
+                    pollingIntervalId = setInterval(() => {
+                        if (!isSubmitting) loadRecords(true);
+                    }, 15000);
+                }
+            }
+        });
 
         /**
          * Menyegarkan data secara manual dari tombol header.
