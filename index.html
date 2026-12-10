@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Catatan Finansial Abrar imut Ganteng — Catatan Keuangan Harian</title>
-    <link rel="icon" type="image/png" href="logogue.jpg">
+    <link rel="icon" type="image/png" href="logogue.png">
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- Google Fonts: Plus Jakarta Sans & JetBrains Mono -->
@@ -92,12 +92,13 @@
     <!-- Header Tipis Bergaya Buku Kas / Jurnal -->
     <header class="border-b border-rule bg-surface">
         <div class="max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-3">
-            <div class="flex flex-wrap items-center gap-2.5 sm:gap-3">
-                <img src="logogue.png" alt="Logo Abrar" onerror="this.style.display='none'"
-                    class="w-10 h-10 rounded-full object-cover object-top border border-rule shrink-0 bg-paper">
+            <div class="flex flex-wrap items-center gap-3">
+                <img id="brand-logo" src="./logogue.png" alt="Logo Abrar"
+                    onerror="handleLogoFallback(this)"
+                    class="w-11 h-11 rounded-full object-cover object-top border border-rule shrink-0 bg-paper">
                 <div>
                     <div class="flex items-baseline gap-2.5">
-                        <span class="text-lg font-bold tracking-tight text-ink">Catatan Finansial Abrar imut Ganteng </span>
+                        <span class="text-lg font-bold tracking-tight text-ink">Catatan Finansial Abrar imut Ganteng</span>
                         <span class="text-rule">/</span>
                         <span id="today-date-label" class="text-xs text-muted font-medium"></span>
                     </div>
@@ -501,7 +502,7 @@
 
         /**
          * Berlangganan perubahan real-time dari tabel `public.transactions` di Supabase.
-         * Dilengkapi fallback polling HTTP jika WebSocket diblokir oleh sandbox browser.
+         * Dilengkapi deteksi sandbox pratinjau & fallback polling HTTP agar bebas SecurityError.
          */
         function subscribeRealtime() {
             if (!sbClient) return;
@@ -516,12 +517,26 @@
                 }, 15000);
             };
 
-            try {
-                if (typeof WebSocket === 'undefined') {
-                    startHttpFallback();
-                    return;
+            // Deteksi apakah berjalan di dalam iframe sandbox (seperti pratinjau Canvas)
+            const isSandboxedPreview = (() => {
+                try {
+                    return window.self !== window.top && (
+                        window.location.origin === 'null' ||
+                        window.location.protocol === 'about:' ||
+                        window.location.protocol === 'blob:' ||
+                        Boolean(window.frameElement && window.frameElement.hasAttribute('sandbox'))
+                    );
+                } catch (e) {
+                    return true;
                 }
+            })();
 
+            if (isSandboxedPreview || typeof WebSocket === 'undefined') {
+                startHttpFallback();
+                return;
+            }
+
+            try {
                 if (realtimeChannel) {
                     sbClient.removeChannel(realtimeChannel);
                 }
@@ -556,7 +571,6 @@
                         }
                     });
             } catch (err) {
-                console.warn('WebSocket tidak diizinkan di lingkungan ini, beralih ke sinkronisasi HTTP:', err);
                 startHttpFallback();
             }
         }
@@ -1254,6 +1268,17 @@
         /**
          * Inisialisasi halaman saat dimuat.
          */
+        function handleLogoFallback(imgEl) {
+            const candidates = ['./logogue.png', './logogue.PNG', './logogue.jpg', './logogue.jpeg'];
+            const tried = Number(imgEl.dataset.tried || 0);
+            if (tried < candidates.length) {
+                imgEl.dataset.tried = String(tried + 1);
+                imgEl.src = candidates[tried];
+            } else {
+                imgEl.style.display = 'none';
+            }
+        }
+
         window.addEventListener('DOMContentLoaded', async () => {
             renderHeaderDate();
             syncCategoryOptions();
