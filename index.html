@@ -425,6 +425,21 @@
         const SUPABASE_ANON_KEY = 'sb_publishable_MCMp-jW2qr12XEUgT7LMLw_K-66lC4u';
 
         /**
+         * Memeriksa apakah kredensial Supabase sudah diisi dengan nilai valid.
+         */
+        const isSupabaseConfigured =
+            typeof window.supabase !== 'undefined' &&
+            SUPABASE_URL &&
+            SUPABASE_ANON_KEY &&
+            !SUPABASE_URL.includes('YOUR_PROJECT_ID') &&
+            !SUPABASE_ANON_KEY.includes('YOUR_ANON_KEY') &&
+            SUPABASE_URL.startsWith('https://');
+
+        const sbClient = isSupabaseConfigured
+            ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+            : null;
+
+        /**
          * Daftar kelompok Pos Budget bawaan sesuai alokasi anggaran.
          */
         const DEFAULT_BUDGET_PRESETS = [
@@ -432,6 +447,31 @@
             { id: 'b-kuota-transport', name: 'Kuota & Transportasi', limit: 150000 },
             { id: 'b-ngopi', name: 'Ngopi dll', limit: 150000 },
             { id: 'b-darurat', name: 'Dana Darurat', limit: 200000 }
+        ];
+
+        const CATEGORY_GROUPS = {
+            expense: [
+                'Makan & Minum',
+                'Transportasi',
+                'Kos/Kebutuhan',
+                'Kuliah/Tugas',
+                'Hiburan',
+                'Lainnya'
+            ],
+            income: [
+                'Gaji/Uang Saku',
+                'Freelance',
+                'Lainnya'
+            ]
+        };
+
+        const EARTH_PALETTE = [
+            '#14532D',
+            '#9A3412',
+            '#B45309',
+            '#1E3A8A',
+            '#4B5563',
+            '#0F766E'
         ];
 
         const STORAGE_KEY = 'buku_kas_transaksi_v1';
@@ -447,4 +487,1105 @@
         let realtimeChannel = null;
         let pollingIntervalId = null;
         let isSubmitting = false;
-// ... existing code ... -->
+
+        /**
+         * Memperbarui indikator status koneksi di header (Supabase Realtime vs Mode Lokal).
+         */
+        function updateConnectionBadge(mode, labelText) {
+            const badge = document.getElementById('connection-badge');
+            const dot = document.getElementById('connection-dot');
+            const text = document.getElementById('connection-text');
+            const footerNote = document.getElementById('footer-storage-note');
+
+            if (text) text.textContent = labelText;
+
+            if (mode === 'realtime') {
+                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-pine/25 bg-pine-tint text-[11px] font-semibold text-pine';
+                dot.className = 'w-2 h-2 rounded-full bg-pine animate-pulse';
+                if (footerNote) footerNote.textContent = 'Buku Kas — Terhubung ke Supabase PostgreSQL Realtime.';
+            } else if (mode === 'sync') {
+                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-pine/25 bg-pine-tint text-[11px] font-semibold text-pine';
+                dot.className = 'w-2 h-2 rounded-full bg-pine';
+                if (footerNote) footerNote.textContent = 'Buku Kas — Terhubung ke Supabase PostgreSQL (Mode Sinkronisasi HTTP).';
+            } else if (mode === 'error') {
+                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-terracotta/25 bg-terracotta-tint text-[11px] font-semibold text-terracotta';
+                dot.className = 'w-2 h-2 rounded-full bg-terracotta';
+                if (footerNote) footerNote.textContent = 'Buku Kas — Gangguan koneksi Supabase, periksa tabel/RLS Anda.';
+            } else {
+                badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-rule bg-paper text-[11px] font-medium text-muted';
+                dot.className = 'w-2 h-2 rounded-full bg-terracotta-warm';
+                if (footerNote) footerNote.textContent = 'Buku Kas — Mode Lokal (localStorage).';
+            }
+        }
+
+        function mapDbRowToRecord(row, fallbackBudgetId) {
+            return {
+                id: String(row.id),
+                budgetId: row.budget_id ? String(row.budget_id) : fallbackBudgetId,
+                type: row.type,
+                amount: Number(row.amount) || 0,
+                category: row.category || 'Lainnya',
+                date: row.tx_date || new Date().toISOString().split('T')[0],
+                note: row.note || '',
+                createdAt: row.created_at || ''
+            };
+        }
+
+        function ensureSelectedBudget() {
+            if (budgets.length === 0) {
+                selectedBudgetId = '';
+                return;
+            }
+            if (!selectedBudgetId || !budgets.some((b) => b.id === selectedBudgetId)) {
+                selectedBudgetId = budgets[0].id;
+            }
+        }
+
+        /**
+         * Memuat daftar Pos Budget dan transaksi dari Supabase (atau fallback localStorage).
+         */
+        async function loadRecords(silent = false) {
+            if (sbClient) {
+                try {
+                    let { data: budgetRows, error: bErr } = await sbClient
+                        .from('budgets')
+                        .select('id, name, target_limit, created_at')
+                        .order('created_at', { ascending: true });
+
+                    if (bErr) {
+                        // Jika tabel budgets belum dibuat di Supabase, tetap muat transactions dengan pos default
+                        const { data: txOnly, error: txErr } = await sbClient
+                            .from('transactions')
+                            .select('id, type, amount, category, note, tx_date, created_at')
+                            .order('tx_date', { ascending: false })
+                            .order('created_at', { ascending: false });
+
+                        if (txErr) throw txErr;
+
+                        budgets = DEFAULT_BUDGET_PRESETS.map((p) => ({ ...p }));
+                        ensureSelectedBudget();
+                        records = Array.isArray(txOnly)
+                            ? txOnly.map((row) => mapDbRowToRecord(row, selectedBudgetId))
+                            : [];
+                        renderAll();
+                        updateConnectionBadge('realtime', 'Supabase Realtime Aktif');
+                        if (!silent) {
+                            showToast('Tabel budgets belum ada di Supabase — jalankan SQL tabel budgets.');
+                        }
+                        return;
+                    }
+
+                    // Jika tabel budgets masih kosong, isi otomatis dengan 4 pos anggaran awal
+                    if (!budgetRows || budgetRows.length === 0) {
+                        const seedRows = DEFAULT_BUDGET_PRESETS.map((p) => ({
+                            name: p.name,
+                            target_limit: p.limit
+                        }));
+                        const { data: insertedBudgets, error: insErr } = await sbClient
+                            .from('budgets')
+                            .insert(seedRows)
+                            .select('id, name, target_limit, created_at');
+
+                        if (insErr) throw insErr;
+                        budgetRows = insertedBudgets || [];
+                    }
+
+                    budgets = budgetRows.map((b) => ({
+                        id: String(b.id),
+                        name: b.name,
+                        limit: Number(b.target_limit) || 0,
+                        createdAt: b.created_at || ''
+                    }));
+                    ensureSelectedBudget();
+
+                    const { data: txRows, error: txErr } = await sbClient
+                        .from('transactions')
+                        .select('id, budget_id, type, amount, category, note, tx_date, created_at')
+                        .order('tx_date', { ascending: false })
+                        .order('created_at', { ascending: false });
+
+                    if (txErr) throw txErr;
+
+                    records = Array.isArray(txRows)
+                        ? txRows.map((row) => mapDbRowToRecord(row, selectedBudgetId))
+                        : [];
+
+                    renderAll();
+                    if (!silent) {
+                        updateConnectionBadge('realtime', 'Supabase Realtime Aktif');
+                    }
+                    return;
+                } catch (err) {
+                    console.error('Supabase fetch error:', err);
+                    updateConnectionBadge('error', 'Koneksi Supabase Bermasalah');
+                    showToast('Gagal terhubung ke Supabase: ' + (err.message || 'Periksa RLS/Tabel'));
+                    return;
+                }
+            }
+
+            // Fallback Mode Lokal
+            updateConnectionBadge('local', 'Mode Lokal (Isi Key Supabase)');
+            try {
+                const rawBudgets = localStorage.getItem(BUDGET_STORAGE_KEY);
+                budgets = rawBudgets ? JSON.parse(rawBudgets) : DEFAULT_BUDGET_PRESETS.map((p) => ({ ...p }));
+                if (!Array.isArray(budgets) || budgets.length === 0) {
+                    budgets = DEFAULT_BUDGET_PRESETS.map((p) => ({ ...p }));
+                }
+                ensureSelectedBudget();
+
+                const rawTx = localStorage.getItem(STORAGE_KEY);
+                const parsedTx = rawTx ? JSON.parse(rawTx) : [];
+                records = Array.isArray(parsedTx)
+                    ? parsedTx.map((r) => ({ ...r, budgetId: r.budgetId || selectedBudgetId }))
+                    : [];
+            } catch (err) {
+                budgets = DEFAULT_BUDGET_PRESETS.map((p) => ({ ...p }));
+                ensureSelectedBudget();
+                records = [];
+            }
+            renderAll();
+        }
+
+        function saveLocalState() {
+            try {
+                localStorage.setItem(BUDGET_STORAGE_KEY, JSON.stringify(budgets));
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
+            } catch (err) {
+                showToast('Penyimpanan browser penuh atau diblokir.');
+            }
+        }
+
+        /**
+         * Berlangganan perubahan real-time pada tabel `budgets` dan `transactions`.
+         */
+        function subscribeRealtime() {
+            if (!sbClient) return;
+
+            const startHttpFallback = () => {
+                updateConnectionBadge('sync', 'Supabase Cloud Aktif');
+                if (pollingIntervalId) clearInterval(pollingIntervalId);
+                pollingIntervalId = setInterval(() => {
+                    if (!isSubmitting) loadRecords(true);
+                }, 15000);
+            };
+
+            const isSandboxedPreview = (() => {
+                try {
+                    return window.self !== window.top && (
+                        window.location.origin === 'null' ||
+                        window.location.protocol === 'about:' ||
+                        window.location.protocol === 'blob:' ||
+                        Boolean(window.frameElement && window.frameElement.hasAttribute('sandbox'))
+                    );
+                } catch (e) {
+                    return true;
+                }
+            })();
+
+            if (isSandboxedPreview || typeof WebSocket === 'undefined') {
+                startHttpFallback();
+                return;
+            }
+
+            try {
+                if (realtimeChannel) {
+                    sbClient.removeChannel(realtimeChannel);
+                }
+
+                realtimeChannel = sbClient
+                    .channel('public:ledger-realtime')
+                    .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, async () => {
+                        await loadRecords(true);
+                    })
+                    .on('postgres_changes', { event: '*', schema: 'public', table: 'budgets' }, async () => {
+                        await loadRecords(true);
+                    })
+                    .subscribe((status, err) => {
+                        if (status === 'SUBSCRIBED') {
+                            if (pollingIntervalId) {
+                                clearInterval(pollingIntervalId);
+                                pollingIntervalId = null;
+                            }
+                            updateConnectionBadge('realtime', 'Supabase Realtime Aktif');
+                        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || err) {
+                            startHttpFallback();
+                        }
+                    });
+            } catch (err) {
+                startHttpFallback();
+            }
+        }
+
+        window.addEventListener('unhandledrejection', (event) => {
+            const msg = String(event?.reason?.message || event?.reason || '');
+            if (msg.includes('WebSocket not available') || msg.includes('realtime/v1/websocket')) {
+                event.preventDefault();
+                updateConnectionBadge('sync', 'Supabase Cloud Aktif');
+                if (!pollingIntervalId && sbClient) {
+                    pollingIntervalId = setInterval(() => {
+                        if (!isSubmitting) loadRecords(true);
+                    }, 15000);
+                }
+            }
+        });
+
+        async function refreshData() {
+            await loadRecords(false);
+            showToast(sbClient ? 'Data disegarkan dari Supabase.' : 'Data lokal dimuat ulang.');
+        }
+
+        function formatIDR(num) {
+            return 'Rp ' + Number(num || 0).toLocaleString('id-ID');
+        }
+
+        function formatShortDate(dateStr) {
+            if (!dateStr) return '-';
+            const [y, m, d] = dateStr.split('-');
+            if (!y || !m || !d) return dateStr;
+            const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+            return `${d} ${months[Number(m) - 1] || m} ${y}`;
+        }
+
+        function escapeText(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function showToast(message) {
+            const bar = document.getElementById('toast-bar');
+            if (!bar) return;
+            const item = document.createElement('div');
+            item.className = 'bg-ink text-surface text-xs font-medium px-4 py-3 rounded border border-rule shadow-sm pointer-events-auto transition-opacity duration-300';
+            item.textContent = message;
+            bar.appendChild(item);
+            setTimeout(() => {
+                item.style.opacity = '0';
+                setTimeout(() => item.remove(), 300);
+            }, 3000);
+        }
+
+        function askConfirmation(title, desc, onConfirm) {
+            const dialog = document.getElementById('confirm-dialog');
+            const titleEl = document.getElementById('confirm-title');
+            const descEl = document.getElementById('confirm-desc');
+            const okBtn = document.getElementById('confirm-ok');
+            const cancelBtn = document.getElementById('confirm-cancel');
+
+            titleEl.textContent = title;
+            descEl.textContent = desc;
+            dialog.classList.remove('hidden');
+            dialog.classList.add('flex');
+
+            const cleanup = () => {
+                dialog.classList.add('hidden');
+                dialog.classList.remove('flex');
+                okBtn.onclick = null;
+                cancelBtn.onclick = null;
+            };
+
+            cancelBtn.onclick = cleanup;
+            okBtn.onclick = async () => {
+                cleanup();
+                await onConfirm();
+            };
+        }
+
+        function renderHeaderDate() {
+            const el = document.getElementById('today-date-label');
+            if (!el) return;
+            el.textContent = new Date().toLocaleDateString('id-ID', {
+                weekday: 'long',
+                day: 'numeric',
+                month: 'long',
+                year: 'numeric'
+            });
+        }
+
+        // =====================================================================
+        // TAHAP 1: MANAJEMEN POS BUDGET
+        // =====================================================================
+        function selectBudget(budgetId, presetTxType = null) {
+            selectedBudgetId = budgetId;
+            viewAllBudgets = false;
+
+            const budgetSelect = document.getElementById('tx-budget');
+            if (budgetSelect) budgetSelect.value = budgetId;
+
+            if (presetTxType === 'income' || presetTxType === 'expense') {
+                const radio = document.querySelector(`input[name="txType"][value="${presetTxType}"]`);
+                if (radio) {
+                    radio.checked = true;
+                    syncCategoryOptions();
+                }
+                const amountInput = document.getElementById('tx-amount');
+                if (amountInput) {
+                    amountInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    amountInput.focus();
+                }
+            }
+
+            renderAll();
+        }
+
+        function onFormBudgetChange(budgetId) {
+            selectedBudgetId = budgetId;
+            viewAllBudgets = false;
+            renderAll();
+        }
+
+        function toggleAllBudgetsScope() {
+            viewAllBudgets = !viewAllBudgets;
+            renderAll();
+        }
+
+        function removeBudget(budgetId, budgetName) {
+            if (budgets.length <= 1) {
+                showToast('Minimal harus tersisa 1 Pos Budget.');
+                return;
+            }
+            askConfirmation(
+                `Hapus Pos "${budgetName}"?`,
+                'Seluruh catatan pemasukan dan pengeluaran di dalam pos ini juga akan ikut terhapus.',
+                async () => {
+                    if (sbClient) {
+                        const { error } = await sbClient.from('budgets').delete().eq('id', budgetId);
+                        if (error) {
+                            showToast('Gagal menghapus pos: ' + error.message);
+                            return;
+                        }
+                        await loadRecords(true);
+                        showToast(`Pos "${budgetName}" dihapus.`);
+                    } else {
+                        budgets = budgets.filter((b) => b.id !== budgetId);
+                        records = records.filter((r) => r.budgetId !== budgetId);
+                        ensureSelectedBudget();
+                        saveLocalState();
+                        renderAll();
+                        showToast(`Pos "${budgetName}" dihapus.`);
+                    }
+                }
+            );
+        }
+
+        function bindBudgetForm() {
+            const form = document.getElementById('budget-form');
+            const limitInput = document.getElementById('budget-limit');
+
+            limitInput.addEventListener('input', (e) => {
+                const digits = e.target.value.replace(/\D/g, '');
+                e.target.value = digits ? Number(digits).toLocaleString('id-ID') : '';
+            });
+
+            form.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                const nameInput = document.getElementById('budget-name');
+                const name = nameInput.value.trim();
+                const limit = Number(limitInput.value.replace(/\D/g, '')) || 0;
+
+                if (!name) {
+                    showToast('Isi nama Pos Budget terlebih dahulu.');
+                    nameInput.focus();
+                    return;
+                }
+
+                if (sbClient) {
+                    const { data, error } = await sbClient
+                        .from('budgets')
+                        .insert([{ name, target_limit: limit }])
+                        .select('id')
+                        .single();
+
+                    if (error) {
+                        showToast('Gagal membuat pos di Supabase: ' + error.message);
+                        return;
+                    }
+                    nameInput.value = '';
+                    limitInput.value = '';
+                    if (data?.id) selectedBudgetId = String(data.id);
+                    viewAllBudgets = false;
+                    await loadRecords(true);
+                    showToast(`Pos "${name}" berhasil dibuat.`);
+                } else {
+                    const newId = 'b-' + Date.now();
+                    budgets.push({ id: newId, name, limit });
+                    selectedBudgetId = newId;
+                    viewAllBudgets = false;
+                    nameInput.value = '';
+                    limitInput.value = '';
+                    saveLocalState();
+                    renderAll();
+                    showToast(`Pos "${name}" dibuat.`);
+                }
+            });
+        }
+
+        function renderBudgets() {
+            const grid = document.getElementById('budget-grid');
+            const select = document.getElementById('tx-budget');
+            if (!grid || !select) return;
+
+            grid.innerHTML = '';
+            select.innerHTML = '';
+
+            budgets.forEach((b) => {
+                const opt = document.createElement('option');
+                opt.value = b.id;
+                opt.textContent = b.limit > 0 ? `${b.name} (Target ${formatIDR(b.limit)})` : b.name;
+                if (b.id === selectedBudgetId) opt.selected = true;
+                select.appendChild(opt);
+
+                let posIncome = 0;
+                let posExpense = 0;
+                records.forEach((r) => {
+                    if (r.budgetId === b.id) {
+                        if (r.type === 'income') posIncome += r.amount;
+                        else posExpense += r.amount;
+                    }
+                });
+
+                const posBalance = posIncome - posExpense;
+                const isSelected = !viewAllBudgets && b.id === selectedBudgetId;
+                const safeId = escapeText(b.id);
+                const safeName = escapeText(b.name);
+
+                const remainingTarget = b.limit > 0 ? (b.limit + posIncome - posExpense) : posBalance;
+                const progressPct = b.limit > 0
+                    ? Math.min(100, Math.round((posExpense / b.limit) * 100))
+                    : 0;
+
+                const card = document.createElement('div');
+                card.className = `rounded-lg border p-3.5 transition cursor-pointer flex flex-col justify-between ${
+                    isSelected
+                        ? 'border-ink bg-paper ring-1 ring-ink'
+                        : 'border-rule bg-surface hover:border-ink/50'
+                }`;
+                card.onclick = () => selectBudget(b.id);
+
+                card.innerHTML = `
+                    <div>
+                        <div class="flex items-start justify-between gap-2">
+                            <div>
+                                <div class="flex items-center gap-1.5">
+                                    <span class="text-sm font-bold text-ink">${safeName}</span>
+                                    ${isSelected ? '<span class="text-[10px] font-mono px-1.5 py-0.2 rounded bg-ink text-surface">Aktif</span>' : ''}
+                                </div>
+                                <div class="text-[11px] text-muted mt-0.5 font-mono">
+                                    ${b.limit > 0 ? 'Anggaran: ' + formatIDR(b.limit) : 'Tanpa batas target'}
+                                </div>
+                            </div>
+                            <button type="button" title="Hapus Pos" onclick="event.stopPropagation(); removeBudget('${safeId}', '${safeName}')"
+                                class="text-xs text-muted hover:text-terracotta px-1.5 py-0.5 rounded">
+                                &times;
+                            </button>
+                        </div>
+
+                        <div class="mt-3 pt-2.5 border-t border-rule/80 space-y-1 text-xs font-mono tabular-nums">
+                            <div class="flex justify-between">
+                                <span class="text-muted font-sans">Sisa Dana:</span>
+                                <span class="font-bold ${remainingTarget < 0 ? 'text-terracotta' : 'text-ink'}">${formatIDR(remainingTarget)}</span>
+                            </div>
+                            <div class="flex justify-between text-[11px]">
+                                <span class="text-pine">+${formatIDR(posIncome)}</span>
+                                <span class="text-terracotta">-${formatIDR(posExpense)}</span>
+                            </div>
+                        </div>
+
+                        ${b.limit > 0 ? `
+                        <div class="mt-2">
+                            <div class="w-full h-1.5 bg-rule rounded-full overflow-hidden">
+                                <div class="h-full ${progressPct >= 90 ? 'bg-terracotta' : 'bg-pine'}" style="width: ${progressPct}%"></div>
+                            </div>
+                        </div>` : ''}
+                    </div>
+
+                    <div class="mt-3 pt-2.5 border-t border-rule grid grid-cols-2 gap-1.5">
+                        <button type="button" onclick="event.stopPropagation(); selectBudget('${safeId}', 'expense')"
+                            class="py-1 px-2 rounded border border-terracotta/30 bg-terracotta-tint/60 text-terracotta text-[11px] font-semibold hover:bg-terracotta hover:text-white transition">
+                            - Keluar
+                        </button>
+                        <button type="button" onclick="event.stopPropagation(); selectBudget('${safeId}', 'income')"
+                            class="py-1 px-2 rounded border border-pine/30 bg-pine-tint/70 text-pine text-[11px] font-semibold hover:bg-pine hover:text-white transition">
+                            + Masuk
+                        </button>
+                    </div>
+                `;
+                grid.appendChild(card);
+            });
+        }
+
+        // =====================================================================
+        // TAHAP 2: FORM & RIWAYAT TRANSAKSI PER POS
+        // =====================================================================
+        function getScopedRecords() {
+            if (viewAllBudgets) return records;
+            return records.filter((r) => r.budgetId === selectedBudgetId);
+        }
+
+        function getBudgetNameById(id) {
+            const found = budgets.find((b) => b.id === id);
+            return found ? found.name : 'Umum';
+        }
+
+        function setFilterType(type) {
+            activeTypeFilter = type;
+            document.querySelectorAll('.filter-type-btn').forEach((btn) => {
+                const isSelected = btn.getAttribute('data-filter-type') === type;
+                if (isSelected) {
+                    btn.classList.add('bg-ink', 'text-surface');
+                    btn.classList.remove('text-muted', 'hover:text-ink');
+                } else {
+                    btn.classList.remove('bg-ink', 'text-surface');
+                    btn.classList.add('text-muted', 'hover:text-ink');
+                }
+            });
+            renderAll();
+        }
+
+        function syncCategoryOptions(selectedValue = null) {
+            const type = document.querySelector('input[name="txType"]:checked').value;
+            const select = document.getElementById('tx-category');
+            const list = CATEGORY_GROUPS[type] || CATEGORY_GROUPS.expense;
+
+            select.innerHTML = '';
+            list.forEach((cat) => {
+                const opt = document.createElement('option');
+                opt.value = cat;
+                opt.textContent = cat;
+                if (selectedValue && selectedValue === cat) opt.selected = true;
+                select.appendChild(opt);
+            });
+        }
+
+        function populateCategoryFilter() {
+            const select = document.getElementById('filter-category');
+            const allCats = Array.from(new Set([
+                ...CATEGORY_GROUPS.expense,
+                ...CATEGORY_GROUPS.income
+            ]));
+
+            allCats.forEach((cat) => {
+                const opt = document.createElement('option');
+                opt.value = cat;
+                opt.textContent = cat;
+                select.appendChild(opt);
+            });
+        }
+
+        function bindAmountInput() {
+            const input = document.getElementById('tx-amount');
+            input.addEventListener('input', (e) => {
+                const digits = e.target.value.replace(/\D/g, '');
+                e.target.value = digits ? Number(digits).toLocaleString('id-ID') : '';
+            });
+        }
+
+        function resetForm() {
+            document.getElementById('editing-id').value = '';
+            const budgetSelect = document.getElementById('tx-budget');
+            if (budgetSelect && selectedBudgetId) budgetSelect.value = selectedBudgetId;
+            document.querySelector('input[name="txType"][value="expense"]').checked = true;
+            syncCategoryOptions();
+            document.getElementById('tx-amount').value = '';
+            document.getElementById('tx-date').value = new Date().toISOString().split('T')[0];
+            document.getElementById('tx-note').value = '';
+
+            document.getElementById('form-heading').textContent = 'Catat Transaksi';
+            document.getElementById('submit-tx-btn').textContent = 'Simpan Transaksi';
+            document.getElementById('cancel-edit-btn').classList.add('hidden');
+        }
+
+        function cancelEdit() {
+            resetForm();
+            showToast('Edit dibatalkan.');
+        }
+
+        function startEdit(id) {
+            const item = records.find((r) => r.id === id);
+            if (!item) return;
+
+            document.getElementById('editing-id').value = item.id;
+            const budgetSelect = document.getElementById('tx-budget');
+            if (budgetSelect && item.budgetId) budgetSelect.value = item.budgetId;
+
+            const radio = document.querySelector(`input[name="txType"][value="${item.type}"]`);
+            if (radio) radio.checked = true;
+            syncCategoryOptions(item.category);
+
+            document.getElementById('tx-amount').value = Number(item.amount).toLocaleString('id-ID');
+            document.getElementById('tx-date').value = item.date;
+            document.getElementById('tx-note').value = item.note;
+
+            document.getElementById('form-heading').textContent = 'Edit Transaksi';
+            document.getElementById('submit-tx-btn').textContent = 'Perbarui Catatan';
+            document.getElementById('cancel-edit-btn').classList.remove('hidden');
+
+            document.getElementById('tx-amount').focus();
+        }
+
+        function removeRecord(id) {
+            askConfirmation(
+                'Hapus catatan ini?',
+                'Catatan transaksi akan dihapus permanen dari pos budget.',
+                async () => {
+                    if (sbClient) {
+                        const { error } = await sbClient.from('transactions').delete().eq('id', id);
+                        if (error) {
+                            showToast('Gagal menghapus di Supabase: ' + error.message);
+                            return;
+                        }
+                        if (document.getElementById('editing-id').value === id) resetForm();
+                        await loadRecords(true);
+                        showToast('Catatan dihapus dari Supabase.');
+                    } else {
+                        records = records.filter((r) => r.id !== id);
+                        if (document.getElementById('editing-id').value === id) resetForm();
+                        saveLocalState();
+                        renderAll();
+                        showToast('Catatan dihapus.');
+                    }
+                }
+            );
+        }
+
+        function askResetAll() {
+            const scopeName = viewAllBudgets ? 'semua pos' : `pos "${getBudgetNameById(selectedBudgetId)}"`;
+            askConfirmation(
+                `Kosongkan catatan di ${scopeName}?`,
+                `Seluruh data pemasukan dan pengeluaran pada ${scopeName} akan dihapus.`,
+                async () => {
+                    if (sbClient) {
+                        let query = sbClient.from('transactions').delete();
+                        if (viewAllBudgets) {
+                            query = query.not('id', 'is', null);
+                        } else {
+                            query = query.eq('budget_id', selectedBudgetId);
+                        }
+                        const { error } = await query;
+                        if (error) {
+                            showToast('Gagal mengosongkan data: ' + error.message);
+                            return;
+                        }
+                        resetForm();
+                        await loadRecords(true);
+                        showToast(`Catatan pada ${scopeName} dikosongkan.`);
+                    } else {
+                        if (viewAllBudgets) {
+                            records = [];
+                        } else {
+                            records = records.filter((r) => r.budgetId !== selectedBudgetId);
+                        }
+                        resetForm();
+                        saveLocalState();
+                        renderAll();
+                        showToast(`Catatan pada ${scopeName} dikosongkan.`);
+                    }
+                }
+            );
+        }
+
+        function setSubmitLoading(loading, isEditMode = false) {
+            isSubmitting = loading;
+            const btn = document.getElementById('submit-tx-btn');
+            btn.disabled = loading;
+            btn.textContent = loading ? 'Menyimpan...' : (isEditMode ? 'Perbarui Catatan' : 'Simpan Transaksi');
+        }
+
+        function bindFormSubmit() {
+            const form = document.getElementById('ledger-form');
+            form.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                if (isSubmitting) return;
+
+                const editId = document.getElementById('editing-id').value;
+                const budgetId = document.getElementById('tx-budget').value || selectedBudgetId;
+                const type = document.querySelector('input[name="txType"]:checked').value;
+                const cleanAmount = Number(document.getElementById('tx-amount').value.replace(/\D/g, ''));
+                const category = document.getElementById('tx-category').value;
+                const date = document.getElementById('tx-date').value;
+                const note = document.getElementById('tx-note').value.trim();
+
+                if (!cleanAmount || cleanAmount <= 0) {
+                    showToast('Masukkan nominal lebih dari Rp 0.');
+                    document.getElementById('tx-amount').focus();
+                    return;
+                }
+                if (!date) {
+                    showToast('Pilih tanggal transaksi.');
+                    document.getElementById('tx-date').focus();
+                    return;
+                }
+                if (!note) {
+                    showToast('Isi keterangan transaksi.');
+                    document.getElementById('tx-note').focus();
+                    return;
+                }
+
+                setSubmitLoading(true, Boolean(editId));
+
+                try {
+                    if (sbClient) {
+                        const dbPayload = {
+                            budget_id: budgetId,
+                            type,
+                            amount: cleanAmount,
+                            category,
+                            tx_date: date,
+                            note
+                        };
+
+                        if (editId) {
+                            const { error } = await sbClient.from('transactions').update(dbPayload).eq('id', editId);
+                            if (error) throw error;
+                            showToast('Catatan diperbarui di Supabase.');
+                        } else {
+                            const { error } = await sbClient.from('transactions').insert([dbPayload]);
+                            if (error) throw error;
+                            showToast('Catatan tersimpan ke Supabase.');
+                        }
+
+                        selectedBudgetId = budgetId;
+                        viewAllBudgets = false;
+                        resetForm();
+                        await loadRecords(true);
+                    } else {
+                        if (editId) {
+                            const idx = records.findIndex((r) => r.id === editId);
+                            if (idx !== -1) {
+                                records[idx] = { id: editId, budgetId, type, amount: cleanAmount, category, date, note };
+                                showToast('Catatan diperbarui.');
+                            }
+                        } else {
+                            records.unshift({
+                                id: 'tx-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+                                budgetId,
+                                type,
+                                amount: cleanAmount,
+                                category,
+                                date,
+                                note
+                            });
+                            showToast('Catatan tersimpan (Mode Lokal).');
+                        }
+
+                        selectedBudgetId = budgetId;
+                        viewAllBudgets = false;
+                        saveLocalState();
+                        resetForm();
+                        renderAll();
+                    }
+                } catch (err) {
+                    console.error('Save transaction error:', err);
+                    showToast('Gagal menyimpan transaksi: ' + (err.message || 'Error'));
+                } finally {
+                    setSubmitLoading(false, Boolean(document.getElementById('editing-id').value));
+                }
+            });
+        }
+
+        function renderScopeBanner() {
+            const heading = document.getElementById('active-budget-heading');
+            const subheading = document.getElementById('active-budget-subheading');
+            const toggleBtn = document.getElementById('toggle-all-scope-btn');
+            const tableHeading = document.getElementById('table-heading');
+
+            if (viewAllBudgets) {
+                heading.textContent = 'Gabungan Semua Pos Budget';
+                subheading.textContent = 'Menampilkan seluruh pemasukan dan pengeluaran dari semua pos.';
+                toggleBtn.textContent = `Kembali ke Pos: ${getBudgetNameById(selectedBudgetId)}`;
+                tableHeading.textContent = 'Riwayat Transaksi (Semua Pos)';
+            } else {
+                const activeBudget = budgets.find((b) => b.id === selectedBudgetId);
+                const name = activeBudget ? activeBudget.name : 'Pos Budget';
+                const limitText = activeBudget && activeBudget.limit > 0
+                    ? ` • Target Anggaran ${formatIDR(activeBudget.limit)}`
+                    : '';
+                heading.textContent = `Pos Budget: ${name}`;
+                subheading.textContent = `Catatan pemasukan & pengeluaran khusus pos ${name}${limitText}.`;
+                toggleBtn.textContent = 'Lihat Gabungan Semua Pos';
+                tableHeading.textContent = `Riwayat Pos: ${name}`;
+            }
+        }
+
+        function renderSummary() {
+            const scoped = getScopedRecords();
+            const activeBudget = budgets.find((b) => b.id === selectedBudgetId);
+            const baseBudget = (!viewAllBudgets && activeBudget) ? activeBudget.limit : 0;
+
+            let totalIncome = 0;
+            let totalExpense = 0;
+            let incomeCount = 0;
+            let expenseCount = 0;
+
+            scoped.forEach((r) => {
+                if (r.type === 'income') {
+                    totalIncome += r.amount;
+                    incomeCount++;
+                } else {
+                    totalExpense += r.amount;
+                    expenseCount++;
+                }
+            });
+
+            const balance = baseBudget + totalIncome - totalExpense;
+            const balanceLabelEl = document.getElementById('summary-balance-label');
+            const balanceEl = document.getElementById('summary-balance');
+            const balanceNoteEl = document.getElementById('summary-balance-note');
+
+            balanceLabelEl.textContent = viewAllBudgets
+                ? 'Total Saldo Semua Pos'
+                : (baseBudget > 0 ? 'Sisa Anggaran Pos' : 'Saldo Pos Ini');
+
+            balanceEl.textContent = (balance < 0 ? '-' : '') + formatIDR(Math.abs(balance));
+            balanceEl.className = `mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums tracking-tight ${
+                balance < 0 ? 'text-terracotta' : 'text-ink'
+            }`;
+
+            balanceNoteEl.textContent = (!viewAllBudgets && baseBudget > 0)
+                ? `Target ${formatIDR(baseBudget)} + Masuk - Keluar`
+                : 'Selisih pemasukan & pengeluaran';
+
+            document.getElementById('summary-income').textContent = formatIDR(totalIncome);
+            document.getElementById('summary-income-count').textContent = `${incomeCount} item`;
+            document.getElementById('summary-expense').textContent = formatIDR(totalExpense);
+            document.getElementById('summary-expense-count').textContent = `${expenseCount} item`;
+        }
+
+        function renderTable() {
+            const tbody = document.getElementById('ledger-tbody');
+            const emptyBox = document.getElementById('empty-ledger');
+            const metaEl = document.getElementById('table-meta');
+
+            const scoped = getScopedRecords();
+            const query = document.getElementById('search-note').value.trim().toLowerCase();
+            const catFilter = document.getElementById('filter-category').value;
+
+            const sorted = [...scoped].sort((a, b) => {
+                if (a.date === b.date) return (b.createdAt || '').localeCompare(a.createdAt || '');
+                return a.date < b.date ? 1 : -1;
+            });
+
+            const filtered = sorted.filter((r) => {
+                const matchType = activeTypeFilter === 'all' || r.type === activeTypeFilter;
+                const matchCat = catFilter === 'all' || r.category === catFilter;
+                const budgetName = getBudgetNameById(r.budgetId).toLowerCase();
+                const matchText = !query ||
+                    r.note.toLowerCase().includes(query) ||
+                    r.category.toLowerCase().includes(query) ||
+                    budgetName.includes(query);
+                return matchType && matchCat && matchText;
+            });
+
+            metaEl.textContent = `${filtered.length} dari ${scoped.length} catatan tampil`;
+            tbody.innerHTML = '';
+
+            if (filtered.length === 0) {
+                emptyBox.classList.remove('hidden');
+                return;
+            }
+
+            emptyBox.classList.add('hidden');
+
+            filtered.forEach((r) => {
+                const isIncome = r.type === 'income';
+                const prefix = isIncome ? '+' : '-';
+                const amountColor = isIncome ? 'text-pine' : 'text-terracotta';
+                const badgeStyle = isIncome
+                    ? 'bg-pine-tint text-pine border-pine/20'
+                    : 'bg-terracotta-tint text-terracotta border-terracotta/20';
+                const safeId = escapeText(r.id);
+                const posTag = viewAllBudgets
+                    ? `<span class="inline-block text-[10px] font-mono px-1.5 py-0.5 rounded bg-paper border border-rule text-muted mr-1">${escapeText(getBudgetNameById(r.budgetId))}</span>`
+                    : '';
+
+                const tr = document.createElement('tr');
+                tr.className = 'hover:bg-paper/60 transition';
+                tr.innerHTML = `
+                    <td class="py-3 px-4 sm:px-5 text-xs font-mono text-muted whitespace-nowrap align-top">
+                        ${formatShortDate(r.date)}
+                    </td>
+                    <td class="py-3 px-3 align-top">
+                        ${posTag}
+                        <span class="inline-block text-[11px] font-medium px-2 py-0.5 rounded border ${badgeStyle}">
+                            ${escapeText(r.category)}
+                        </span>
+                        <div class="mt-1 font-medium text-ink leading-snug">${escapeText(r.note)}</div>
+                    </td>
+                    <td class="py-3 px-4 sm:px-5 text-right font-mono text-xs sm:text-sm font-semibold tabular-nums whitespace-nowrap align-top ${amountColor}">
+                        ${prefix}${formatIDR(r.amount)}
+                    </td>
+                    <td class="py-3 px-3 sm:px-5 text-right whitespace-nowrap align-top">
+                        <button type="button" onclick="startEdit('${safeId}')" class="text-xs font-medium text-muted hover:text-ink underline mr-2.5">
+                            Edit
+                        </button>
+                        <button type="button" onclick="removeRecord('${safeId}')" class="text-xs font-medium text-muted hover:text-terracotta underline">
+                            Hapus
+                        </button>
+                    </td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+
+        function renderCharts() {
+            const scoped = getScopedRecords();
+            const expenseByCategory = {};
+            let totalIncome = 0;
+            let totalExpense = 0;
+
+            scoped.forEach((r) => {
+                if (r.type === 'income') {
+                    totalIncome += r.amount;
+                } else {
+                    totalExpense += r.amount;
+                    expenseByCategory[r.category] = (expenseByCategory[r.category] || 0) + r.amount;
+                }
+            });
+
+            const catLabels = Object.keys(expenseByCategory);
+            const catValues = Object.values(expenseByCategory);
+            const catCanvas = document.getElementById('categoryChart');
+            const catEmpty = document.getElementById('category-chart-empty');
+
+            if (categoryChart) {
+                categoryChart.destroy();
+                categoryChart = null;
+            }
+
+            if (catLabels.length === 0) {
+                catCanvas.classList.add('hidden');
+                catEmpty.classList.remove('hidden');
+            } else {
+                catCanvas.classList.remove('hidden');
+                catEmpty.classList.add('hidden');
+                categoryChart = new Chart(catCanvas.getContext('2d'), {
+                    type: 'doughnut',
+                    data: {
+                        labels: catLabels,
+                        datasets: [{
+                            data: catValues,
+                            backgroundColor: EARTH_PALETTE.slice(0, catLabels.length),
+                            borderColor: '#FCFBF8',
+                            borderWidth: 2
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        cutout: '62%',
+                        plugins: {
+                            legend: {
+                                position: 'right',
+                                labels: {
+                                    boxWidth: 10,
+                                    font: { family: '"Plus Jakarta Sans", sans-serif', size: 11 },
+                                    color: '#18181B'
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            const balCanvas = document.getElementById('balanceChart');
+            if (balanceChart) {
+                balanceChart.destroy();
+                balanceChart = null;
+            }
+
+            balanceChart = new Chart(balCanvas.getContext('2d'), {
+                type: 'bar',
+                data: {
+                    labels: ['Pemasukan', 'Pengeluaran'],
+                    datasets: [{
+                        data: [totalIncome, totalExpense],
+                        backgroundColor: ['#14532D', '#9A3412'],
+                        borderRadius: 4,
+                        barThickness: 42
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: { legend: { display: false } },
+                    scales: {
+                        y: {
+                            beginAtZero: true,
+                            grid: { color: '#E2E0D8' },
+                            ticks: {
+                                font: { family: '"JetBrains Mono", monospace', size: 10 },
+                                color: '#64635E'
+                            }
+                        },
+                        x: {
+                            grid: { display: false },
+                            ticks: {
+                                font: { family: '"Plus Jakarta Sans", sans-serif', size: 11, weight: '600' },
+                                color: '#18181B'
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        function exportCSV() {
+            if (records.length === 0) {
+                showToast('Tidak ada data untuk diekspor.');
+                return;
+            }
+
+            const escapeCsv = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+            const header = ['Pos_Budget', 'Tanggal', 'Jenis', 'Kategori', 'Keterangan', 'Nominal_IDR'];
+            const lines = records.map((r) => [
+                escapeCsv(getBudgetNameById(r.budgetId)),
+                escapeCsv(r.date),
+                escapeCsv(r.type === 'income' ? 'Pemasukan' : 'Pengeluaran'),
+                escapeCsv(r.category),
+                escapeCsv(r.note),
+                r.type === 'income' ? r.amount : -r.amount
+            ].join(','));
+
+            const csvString = '\uFEFF' + [header.join(','), ...lines].join('\n');
+            const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+
+            const link = document.createElement('a');
+            const stamp = new Date().toISOString().split('T')[0];
+            link.href = url;
+            link.download = `buku-kas-pos-budget-${stamp}.csv`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+
+            showToast('Berkas CSV berhasil diunduh.');
+        }
+
+        function renderAll() {
+            renderBudgets();
+            renderScopeBanner();
+            renderSummary();
+            renderTable();
+            renderCharts();
+        }
+
+        window.addEventListener('DOMContentLoaded', async () => {
+            renderHeaderDate();
+            syncCategoryOptions();
+            populateCategoryFilter();
+            bindBudgetForm();
+            bindAmountInput();
+            bindFormSubmit();
+
+            document.getElementById('tx-date').value = new Date().toISOString().split('T')[0];
+
+            await loadRecords();
+            subscribeRealtime();
+        });
+    </script>
+</body>
+</html>
